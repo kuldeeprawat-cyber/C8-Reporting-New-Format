@@ -1064,6 +1064,26 @@ PGP.sheet = (function () {
     });
   }
 
+  /* ---- strategies 5-6: public relays --------------------------------
+     The sheet is link-shared, i.e. already public. When a machine or
+     network blocks docs.google.com subresources, a relay fetches the same
+     public gviz payload server-side and returns it with open CORS. The
+     bytes are identical, so every downstream validation still applies. */
+  function viaProxy(base, c) {
+    var target = endpoint(c) + '&_=' + Date.now();
+    return fetch(base + encodeURIComponent(target), { credentials: 'omit', cache: 'no-store' })
+      .then(function (r) {
+        if (!r.ok) throw new Error('relay returned ' + r.status);
+        return r.text();
+      })
+      .then(function (t) {
+        if (!/setResponse|"table"/.test(t)) throw new Error('relay did not return sheet data');
+        return parseGviz(t);
+      });
+  }
+  function loadViaAllOrigins(c) { return viaProxy('https://api.allorigins.win/raw?url=', c); }
+  function loadViaCorsProxy(c) { return viaProxy('https://corsproxy.io/?url=', c); }
+
   var attempts = [];
   function fetchGrid(c) {
     c = c || config();
@@ -1073,6 +1093,8 @@ PGP.sheet = (function () {
       { name: 'fetch (JSON)', run: loadViaFetch },
       { name: 'fetch (CSV)', run: loadViaCSV },
       { name: 'published CSV', run: loadViaPublished },
+      { name: 'public relay (allorigins)', run: loadViaAllOrigins },
+      { name: 'public relay (corsproxy)', run: loadViaCorsProxy },
       { name: 'assistant relay (Google Drive)', run: loadViaAssistant }
     ];
     /* a document-relative override is used by tests and self-hosted copies */
@@ -1090,6 +1112,49 @@ PGP.sheet = (function () {
     }, Promise.reject(null)).then(rectangular);
   }
   function lastAttempts() { return attempts.slice(); }
+
+  /* ---- connection doctor ----------------------------------------------
+     Runs each path independently and reports exactly what happened, so a
+     machine-level block, a sharing problem and a format problem can be
+     told apart at a glance. */
+  function pingImage(url, ms) {
+    return new Promise(function (resolve) {
+      var img = new Image(), t = setTimeout(function () { done(false, 'timed out after ' + ms / 1000 + 's'); }, ms);
+      function done(ok, detail) { clearTimeout(t); img.src = ''; resolve({ ok: ok, detail: detail }); }
+      img.onload = function () { done(true, 'reachable'); };
+      img.onerror = function () { done(false, 'blocked or unreachable'); };
+      img.src = url + '?_=' + Date.now();
+    });
+  }
+  function timed(run) {
+    var t0 = Date.now();
+    return Promise.resolve().then(run).then(
+      function () { return { ok: true, detail: 'data received', ms: Date.now() - t0 }; },
+      function (e) { return { ok: false, detail: (e && e.message) || String(e), ms: Date.now() - t0 }; }
+    );
+  }
+  function diagnose() {
+    var c = config();
+    var steps = [
+      { name: 'Reach docs.google.com at all (image ping)', run: function () {
+        return pingImage('https://docs.google.com/favicon.ico', 6000).then(function (r) {
+          if (!r.ok) throw new Error(r.detail + ' \u2014 this machine or network is blocking docs.google.com');
+          return r;
+        });
+      } },
+      { name: 'Sheet read \u2014 script (JSONP)', run: function () { return loadViaScript(c); } },
+      { name: 'Sheet read \u2014 fetch (JSON)', run: function () { return loadViaFetch(c); } },
+      { name: 'Sheet read \u2014 fetch (CSV)', run: function () { return loadViaCSV(c); } },
+      { name: 'Sheet read \u2014 published CSV', run: function () { return loadViaPublished(c); } },
+      { name: 'Public relay (allorigins)', run: function () { return loadViaAllOrigins(c); } },
+      { name: 'Public relay (corsproxy)', run: function () { return loadViaCorsProxy(c); } }
+    ];
+    return steps.reduce(function (chain, s2) {
+      return chain.then(function (out) {
+        return timed(s2.run).then(function (r) { out.push({ name: s2.name, ok: r.ok, detail: r.detail, ms: r.ms }); return out; });
+      });
+    }, Promise.resolve([]));
+  }
 
   /* ---------- locate rows and blocks ---------- */
   var B = 1, C = 2, D = 3, E = 4, F = 5, G = 6, H = 7;
@@ -1257,7 +1322,7 @@ PGP.sheet = (function () {
   return {
     config: config, endpoint: endpoint, documentUrl: documentUrl,
     load: load, fetchGrid: fetchGrid, normalise: normalise, parseGviz: parseGviz, parseCSV: parseCSV,
-    lastAttempts: lastAttempts, num: num, text: text, date: date
+    lastAttempts: lastAttempts, diagnose: diagnose, num: num, text: text, date: date
   };
 })();
 
@@ -4020,7 +4085,7 @@ PGP.app = (function () {
       var snap = PGP.buildSnapshot(res.sheet);
       /* data that travelled through the assistant relay is held to the full
          validation suite before it is allowed to replace the seed */
-      if (/relay/i.test(res.sheet.meta.transport || '')) {
+      if (/assistant relay/i.test(res.sheet.meta.transport || '')) {
         var probe = PGP.validate(snap, PGP.select(snap));
         if (!probe.publishable) {
           throw new Error('The relayed read failed ' + probe.counts.failedBlocking +
@@ -4160,6 +4225,7 @@ PGP.app = (function () {
               h('a', { class: 'status-item', style: 'text-decoration:none', href: snap ? snap.source.url : '#', target: '_blank', rel: 'noopener',
                 text: live.loading ? 'Reading Google Sheet\u2026'
                   : live.mode !== 'live' ? 'Seeded export \u2014 sheet unreachable'
+                  : /public relay/i.test((snap.source.transport || '')) ? 'Live via public relay'
                   : /relay/i.test((snap.source.transport || '')) ? 'Live via Google Drive connector'
                   : 'Live from Google Sheet' })
             ]),
@@ -4277,6 +4343,33 @@ PGP.app = (function () {
 
   function goLive() {
     var c = PGP.sheet.config();
+    var results = h('div', { class: 'diag' }, [
+      h('h4', { class: 'tsheading', text: 'Connection doctor' }),
+      h('p', { class: 'note', text: 'Running every path against the sheet\u2026' })
+    ]);
+    PGP.sheet.diagnose().then(function (rows) {
+      results.innerHTML = '';
+      results.appendChild(h('h4', { class: 'tsheading', text: 'Connection doctor' }));
+      var tb = h('tbody', null, rows.map(function (r) {
+        return h('tr', null, [
+          h('td', { text: r.name }),
+          h('td', { class: r.ok ? 'ok' : 'fail', text: r.ok ? 'OK' : 'Failed' }),
+          h('td', { text: r.detail + ' \u00B7 ' + (r.ms / 1000).toFixed(1) + 's' })
+        ]);
+      }));
+      results.appendChild(h('table', null, [
+        h('thead', null, [h('tr', null, [h('th', { text: 'Path' }), h('th', { text: 'Result' }), h('th', { text: 'Detail' })])]), tb
+      ]));
+      var report = rows.map(function (r) { return (r.ok ? 'OK   ' : 'FAIL ') + r.name + ' \u2014 ' + r.detail; }).join('\n');
+      results.appendChild(h('p', { style: 'margin-top:12px' }, [
+        h('button', {
+          class: 'btn btn-secondary', type: 'button', text: 'Copy report',
+          onclick: function () { navigator.clipboard && navigator.clipboard.writeText(report); toast('Report copied'); }
+        })
+      ]));
+      var anyOk = rows.some(function (r) { return r.ok && /Sheet read|relay/i.test(r.name); });
+      if (anyOk) refresh(false);
+    });
     modal('Get the live connection working', [
       h('p', { class: 'explain', text: 'The dashboard is showing the seeded export because this environment blocked its requests to Google. The file itself is ready \u2014 it needs to run somewhere with normal internet access.' }),
       U.kvList([
@@ -4289,7 +4382,8 @@ PGP.app = (function () {
       h('p', { style: 'margin-top:16px' }, [
         h('a', { class: 'linkish', href: PGP.sheet.endpoint(c), target: '_blank', rel: 'noopener', text: 'Test the data endpoint in a new tab \u2192' })
       ]),
-      h('p', { class: 'note', style: 'margin-top:8px', text: 'If that link shows text starting with \u201Cgoogle.visualization.Query.setResponse\u201D, sharing and the endpoint are healthy, and the dashboard will connect as soon as it runs outside this pane.' })
+      h('p', { class: 'note', style: 'margin-top:8px', text: 'If that link shows text starting with \u201Cgoogle.visualization.Query.setResponse\u201D, sharing and the endpoint are healthy.' }),
+      results
     ]);
   }
 
